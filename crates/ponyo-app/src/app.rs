@@ -16,6 +16,32 @@ enum Choice { Channel(String), Favorite }
 
 pub struct Shared { pub srcs: Vec<Box<dyn WallpaperSource>>, pub http: UreqHttp, pub setter: Box<dyn WallpaperSetter>, pub thumb_dir: PathBuf, pub full_dir: PathBuf, pub log_path: PathBuf }
 
+/// 第二实例 → 主实例的「显示主窗口」信号。单实例接受线程收到连接即置位，
+/// 主循环每帧消费并清位。用原子布尔而非通道，便于跨线程且无需拆分发送/接收端。
+static RESTORE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 主实例的 egui 上下文；置位后用它 `request_repaint`，即使窗口隐藏也能触发 `logic`。
+static RESTORE_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// 接受线程收到第二实例连接时调用，请求主实例唤回窗口。
+pub(crate) fn signal_restore() {
+    RESTORE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // 窗口隐藏时 eframe 不跑 ui()，需要靠 request_repaint 唤醒 logic() 消费请求。
+    if let Some(ctx) = RESTORE_CTX.get() { ctx.request_repaint(); }
+}
+
+/// 主循环每帧调用：消费「唤回」请求，返回本次是否需要恢复主窗口。
+fn take_restore_request() -> bool {
+    RESTORE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 启动时是否隐藏到托盘：只认启动参数 `--minimized`（开机自启项也带这个参数）。
+/// 配置项 `StartMinimized` 只用于生成自启命令行，**不**参与手动启动的可见性判定：
+/// C# 迁移过来的配置默认是 true，若拿它判定，用户正常双击 exe 就会创建隐藏窗口
+/// （visible=false），看起来像「点了没反应」（测试第 4 轮 DEF-1）。
+fn should_start_hidden(arg_minimized: bool) -> bool {
+    arg_minimized
+}
+
 enum NetMsg { Chain(String), Latency(String) }
 
 pub struct App {
@@ -34,9 +60,9 @@ pub struct App {
 }
 
 fn autostart_get() -> bool { std::process::Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "PonyoWallpaper"]).output().map(|o| o.status.success()).unwrap_or(false) }
-fn autostart_set(on: bool) {
+fn autostart_set(on: bool, hidden: bool) {
     let k = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    let exe = std::env::current_exe().map(|p| format!("\"{}\" --minimized", p.display())).unwrap_or_default();
+    let exe = std::env::current_exe().map(|p| if hidden { format!("\"{}\" --minimized", p.display()) } else { format!("\"{}\"", p.display()) }).unwrap_or_default();
     let _ = if on { std::process::Command::new("reg").args(["add", k, "/v", "PonyoWallpaper", "/d", &exe, "/f"]).output() } else { std::process::Command::new("reg").args(["delete", k, "/v", "PonyoWallpaper", "/f"]).output() };
 }
 
@@ -155,7 +181,7 @@ fn top_bar_widths(full: f32) -> (f32, f32, f32) {
 }
 
 fn menu_button<'a>(ui: &mut egui::Ui, text: &'a str, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    egui::containers::menu::MenuButton::from_button(egui::Button::new(text).right_text(egui::containers::menu::SubMenuButton::arrow_atom(Some(theme::TEXT))))
+    egui::containers::menu::MenuButton::from_button(egui::Button::new(text).right_text(egui::containers::menu::SubMenuButton::arrow_atom(Some(theme::text(ui.ctx())))))
         .ui(ui, add).0
 }
 
@@ -223,11 +249,24 @@ impl App {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         install_cjk_font(&cc.egui_ctx);
+        let _ = RESTORE_CTX.set(cc.egui_ctx.clone());
         let base = ponyo_core::paths::AppPaths::detect("");
+        // 首次运行（尚无配置文件）时默认显示窗口：C# 迁移默认 StartMinimized=true，
+        // 新装用户双击 exe 若直接隐藏到托盘子会以为「没反应」。之后按用户设置走。
+        let first_run = !base.config_file().exists();
         let mut cfg = ponyo_core::config::AppConfig::load(&base.config_file());
         cfg.migrate();
+        if first_run { cfg.start_minimized = false; }
         let paths = ponyo_core::paths::AppPaths::detect(&cfg.cache_dir_path);
         paths.ensure();
+        // DEF-6：把「代理 407，已回退直连」写进同一份 ponyo.log（不打印代理 URL/凭据）。
+        ponyo_core::sources::set_proxy_log_path(paths.logs().join("ponyo.log"));
+        // 启动清理旧版本残留的坏缓存（HTML 错误页等），避免灰块/红框。仅删非图片头文件。
+        let (bad_full, _) = ponyo_core::sources::clean_bad_cache(&paths.full_dir());
+        let (bad_thumb, _) = ponyo_core::sources::clean_bad_cache(&paths.thumb_dir());
+        if bad_full + bad_thumb > 0 {
+            log_line(&paths.logs().join("ponyo.log"), &format!("启动清理坏缓存：原图 {bad_full} 个，缩略图 {bad_thumb} 个"));
+        }
         let chain = Arc::new(Chain::new(chain_input(&cfg)));
         theme::apply(&cc.egui_ctx, cfg.theme);
         let sh = Arc::new(Shared {
@@ -236,7 +275,7 @@ impl App {
         });
         let (tx, rx) = mpsc::channel();
         let (net_tx, net_rx) = mpsc::channel();
-        let start_hidden = std::env::args().any(|a| a == "--minimized") || cfg.start_minimized;
+        let start_hidden = should_start_hidden(std::env::args().any(|a| a == "--minimized"));
         let mut a = App { sh, tx, rx, items: vec![], thumbs: Default::default(), thumb_uv: Default::default(), enabled: vec![true, true, true, false], channel: "nature_landscape".into(), page: 0, generation: 0, loading: false, status: "就绪".into(),
             source_order: cfg.order(), group: None, favorites_view: false, empty_note: None,
             auto: true, interval: 30, scope: vec![true, true, false, false], scope_fav: false, next_at: Instant::now() + Duration::from_secs(1800), rot_idx: 0, fill: FillMode::Fill, per_monitor: false, preview: None, favs: ponyo_core::store::load_list(&paths.favorites_file()), fav_path: paths.favorites_file(), hist_path: paths.history_file(), sys: sys_hooks(),
@@ -250,6 +289,11 @@ impl App {
         a.reorder_sources();
         if a.enabled.iter().all(|b| !*b) { a.enabled[0] = true; }
         a.next_at = Instant::now() + Duration::from_secs(a.interval as u64 * 60);
+        // 启动即写一条日志，确保 ponyo.log 能反映每次启动（隐藏到托盘时也有记录）。
+        log_line(&a.sh.log_path, &format!(
+            "=== 启动 v{} start_hidden={} cache={} 源={} 轮换={}分 ===",
+            env!("CARGO_PKG_VERSION"), a.start_hidden, a.sh.full_dir.display(),
+            a.source_order.join(","), a.interval));
         let saved_view = a.cfg.sub.clone();
         match saved_view.as_str() {
             "fav" => a.show_favorites(),
@@ -324,6 +368,8 @@ impl App {
         let group = self.group.clone();
         let en = self.enabled_indices();
         std::thread::spawn(move || {
+            let scope_desc = group.as_deref().map(|g| format!("类目:{g}")).unwrap_or_else(|| format!("频道:{ch}"));
+            log_line(&sh.log_path, &format!("拉取开始 第{page}页 {scope_desc} 源={:?}", en.iter().map(|i| sh.srcs[*i].key()).collect::<Vec<_>>()));
             let mut all = vec![]; let mut used = vec![]; let mut seen = std::collections::HashSet::new();
             for ch in fetch_channels(group.as_deref(), &ch) {
                 let req = FetchRequest { page: if group.is_some() { 1 } else { page }, per_page: if group.is_some() { 4 } else { 12 }, channel_key: ch, resolution: resolution.clone(), sorting: sorting.clone(), ..Default::default() };
@@ -547,6 +593,26 @@ mod tests {
     }
 
     #[test]
+    fn normal_start_is_visible_unless_minimized_requested() {
+        // 正常双击（无 --minimized）必须可见，即使配置里 StartMinimized=true 也一样：
+        // DEF-1 的实测现象就是配置默认 true 把普通启动也隐藏了。
+        assert!(!should_start_hidden(false), "normal start must be visible");
+        // 只有自启项/带参启动才隐藏（autostart_set(on, true) 会写 --minimized）。
+        assert!(should_start_hidden(true), "autostart passes --minimized");
+    }
+
+    #[test]
+    fn second_instance_restore_request_is_consumed_once() {
+        // 清掉可能残留的置位，避免与其他测试交叉影响。
+        let _ = take_restore_request();
+        assert!(!take_restore_request(), "无请求时不应唤回");
+        signal_restore();
+        signal_restore();
+        assert!(take_restore_request(), "有请求时必须唤回一次");
+        assert!(!take_restore_request(), "请求消费后必须清零，避免每帧重复恢复");
+    }
+
+    #[test]
     fn grid_never_overflows_available_width() {
         for width in [520.0, 800.0, 1280.0, 1600.0, 2400.0] {
             let (cols, card_w, gap) = grid_layout(width);
@@ -644,15 +710,15 @@ impl App {
     fn source_menu(&mut self, ui: &mut egui::Ui) {
         let label = format!("壁纸源 {}", self.enabled.iter().filter(|b| **b).count());
         let _resp = menu_button(ui, &label, |ui| {
-            ui.label(egui::RichText::new("按住条目上下拖动，顺序即拉取与轮换优先级；勾选决定是否启用").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("按住条目上下拖动，顺序即拉取与轮换优先级；勾选决定是否启用").size(12.0).color(theme::muted(ui.ctx())));
             ui.add_space(4.0);
             let mut from = None;
             for (pos, key) in self.source_order.clone().iter().enumerate() {
                 let Some(idx) = self.sh.srcs.iter().position(|s| s.key() == key) else { continue };
                 let id = egui::Id::unique(key.as_str());
                 let resp = ui.dnd_drag_source(id, pos, |ui| {
-                    egui::Frame::new().fill(theme::SURFACE_2).corner_radius(theme::RADIUS_WIDGET).inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| ui.horizontal(|ui| { ui.label(egui::RichText::new("拖动").size(11.0).color(theme::MUTED)); ui.checkbox(&mut self.enabled[idx], self.sh.srcs[idx].display_name()); }));
+                    egui::Frame::new().fill(theme::surface_2(ui.ctx())).corner_radius(theme::RADIUS_WIDGET).inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| ui.horizontal(|ui| { ui.label(egui::RichText::new("拖动").size(11.0).color(theme::muted(ui.ctx()))); ui.checkbox(&mut self.enabled[idx], self.sh.srcs[idx].display_name()); }));
                 }).response;
                 if resp.hovered() { ui.painter().rect_stroke(resp.rect, theme::RADIUS_WIDGET, egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside); }
                 if let Some(p) = resp.dnd_release_payload::<usize>() { from = Some((*p, pos)); }
@@ -673,10 +739,10 @@ impl App {
             ui.checkbox(&mut self.auto, "自动更换");
             ui.label(format!("下一张 {} 秒后", self.next_at.saturating_duration_since(Instant::now()).as_secs()));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("间隔").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("间隔").size(12.0).color(theme::muted(ui.ctx())));
             for m in [10u32, 30, 60, 1440] { if ui.radio_value(&mut self.interval, m, if m < 60 { format!("{m} 分") } else if m == 60 { "1 小时".into() } else { "每天".into() }).clicked() { self.next_at = Instant::now() + Duration::from_secs(m as u64 * 60); } }
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("二级分类（多选）").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("二级分类（多选）").size(12.0).color(theme::muted(ui.ctx())));
             let mut keys = ponyo_core::channels::RotationScope::from_groups(&self.scope, self.scope_fav).channels;
             let mut changed = false;
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
@@ -708,19 +774,19 @@ impl App {
 
     fn display_menu(&mut self, ui: &mut egui::Ui) {
         let _resp = menu_button(ui, &format!("显示 {}", self.fill.label()), |ui| {
-            ui.label(egui::RichText::new("填充方式").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("填充方式").size(12.0).color(theme::muted(ui.ctx())));
             let caps = self.sh.setter.capabilities();
             for m in FillMode::ALL { ui.add_enabled_ui(caps.fill_modes.contains(&m), |ui| { ui.radio_value(&mut self.fill, m, m.label()); }); }
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("分辨率").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("分辨率").size(12.0).color(theme::muted(ui.ctx())));
             for r in ["1920x1080", "2560x1440", "3840x2160"] { ui.radio_value(&mut self.cfg.resolution, r.to_string(), r); }
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("排序").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("排序").size(12.0).color(theme::muted(ui.ctx())));
             egui::ComboBox::from_id_salt("sorting").selected_text(&self.cfg.sorting).show_ui(ui, |ui| {
                 for s in ["random", "toplist", "date_added", "relevance"] { ui.selectable_value(&mut self.cfg.sorting, s.to_string(), s); }
             });
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("多显示器").size(12.0).color(theme::MUTED));
+            ui.label(egui::RichText::new("多显示器").size(12.0).color(theme::muted(ui.ctx())));
             ui.radio_value(&mut self.per_monitor, false, "所有屏幕同图");
             ui.add_enabled_ui(caps.per_monitor, |ui| { ui.radio_value(&mut self.per_monitor, true, "每屏独立"); });
         });
@@ -761,7 +827,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading(title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{} 张", self.items.len())).size(12.0).color(theme::MUTED));
+                    ui.label(egui::RichText::new(format!("{} 张", self.items.len())).size(12.0).color(theme::muted(ui.ctx())));
                 });
             });
             ui.add_space(6.0);
@@ -770,7 +836,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
                     ui.heading("这里还没有图片");
-                    ui.label(egui::RichText::new(note).color(theme::MUTED));
+                    ui.label(egui::RichText::new(note).color(theme::muted(ui.ctx())));
                     ui.add_space(8.0);
                     if ui.button("换一批").clicked() { self.reload(); }
                 });
@@ -824,7 +890,7 @@ impl App {
                     if let Some(uv) = self.thumb_uv.get(&sid) { img = img.uv(*uv); }
                     ui.add(img)
                 }
-                None => { let (r, pt) = ui.allocate_painter(egui::vec2(w, h), egui::Sense::click()); pt.rect_filled(r.rect, egui::CornerRadius::same(theme::RADIUS_CARD), theme::SURFACE_2); r }
+                None => { let (r, pt) = ui.allocate_painter(egui::vec2(w, h), egui::Sense::click()); pt.rect_filled(r.rect, egui::CornerRadius::same(theme::RADIUS_CARD), theme::surface_2(ui.ctx())); r }
             };
             ui.painter().rect_filled(egui::Rect::from_min_max(r.rect.left_bottom() - egui::vec2(0.0, 28.0), r.rect.right_bottom()), egui::CornerRadius { nw: 0, ne: 0, sw: theme::RADIUS_CARD, se: theme::RADIUS_CARD }, Color32::from_black_alpha(if r.hovered() { 170 } else { 100 }));
             ui.painter().text(r.rect.left_bottom() + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, if r.hovered() { "单击预览　双击设为壁纸" } else { it.resolution.as_str() }, egui::FontId::proportional(11.0), theme::TEXT);
@@ -861,7 +927,7 @@ impl App {
                 for i in 0..cols {
                     if i > 0 { ui.add_space(gap); }
                     let (r, pt) = ui.allocate_painter(egui::vec2(w, w * theme::CARD_RATIO), egui::Sense::hover());
-                    pt.rect_filled(r.rect, egui::CornerRadius::same(theme::RADIUS_CARD), theme::SURFACE_2.gamma_multiply(a));
+                    pt.rect_filled(r.rect, egui::CornerRadius::same(theme::RADIUS_CARD), theme::surface_2(ui.ctx()).gamma_multiply(a));
                 }
             });
             ui.add_space(gap);
@@ -892,7 +958,7 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("{}，{}", it.store_id(), it.resolution)).color(theme::MUTED));
+                ui.label(egui::RichText::new(format!("{}，{}", it.store_id(), it.resolution)).color(theme::muted(ui.ctx())));
                 if ui.button("设为壁纸").clicked() { self.apply(&it); }
                 let fav = self.favs.iter().any(|f| f.store_id() == it.store_id());
                 if ui.button(if fav { "取消收藏" } else { "收藏" }).clicked() {
@@ -933,8 +999,12 @@ impl App {
                     }
                     ui.add_space(8.0);
                     section(ui, "系统", |ui| {
-                        if ui.checkbox(&mut self.autostart, "开机自启").changed() { autostart_set(self.autostart); }
-                        if ui.checkbox(&mut self.cfg.start_minimized, "启动最小化到托盘").changed() { self.cfg.save(&self.cfg_path); }
+                        if ui.checkbox(&mut self.autostart, "开机自启").changed() { autostart_set(self.autostart, self.cfg.start_minimized); }
+                        // 该项只决定「自启时是否带 --minimized」，不影响手动双击启动的可见性。
+                        if ui.checkbox(&mut self.cfg.start_minimized, "自启时最小化到托盘").changed() {
+                            self.cfg.save(&self.cfg_path);
+                            if self.autostart { autostart_set(true, self.cfg.start_minimized); }
+                        }
                         ui.horizontal(|ui| {
                             ui.label("界面主题");
                             let mut t = self.cfg.theme;
@@ -947,7 +1017,7 @@ impl App {
                     section(ui, "网络与代理", |ui| {
                         ui.label(format!("当前链路：{}", self.net_chain));
                         ui.label(format!("延迟：{}", self.net_latency));
-                        ui.label(egui::RichText::new("链路顺序：直连，默认反代主备，用户代理。默认地址不会写入日志。").size(12.0).color(theme::MUTED));
+                        ui.label(egui::RichText::new("链路顺序：直连，默认反代主备，用户代理。默认地址不会写入日志。").size(12.0).color(theme::muted(ui.ctx())));
                         ui.horizontal(|ui| {
                             do_ping = ui.button("测速").clicked();
                             do_restore = ui.button("恢复默认代理").clicked();
@@ -961,7 +1031,7 @@ impl App {
                             if ui.add(egui::Slider::new(&mut self.cfg.cache_limit_mb, 100..=10240)).changed() { self.cfg.save(&self.cfg_path); }
                         });
                         ui.label(format!("已用 {used} MB，收藏 {} 张", self.favs.len()));
-                        ui.label(egui::RichText::new(format!("缓存目录：{}", self.sh.full_dir.display())).size(12.0).color(theme::MUTED));
+                        ui.label(egui::RichText::new(format!("缓存目录：{}", self.sh.full_dir.display())).size(12.0).color(theme::muted(ui.ctx())));
                         ui.horizontal(|ui| {
                             ui.label("新目录");
                             ui.add(egui::TextEdit::singleline(&mut self.cache_dir_edit).hint_text("留空恢复默认，保存后重启生效").desired_width(260.0));
@@ -999,12 +1069,12 @@ impl App {
                     });
                     section(ui, "诊断", |ui| {
                         do_open_logs = ui.button("打开日志文件夹").clicked();
-                        ui.label(egui::RichText::new("Ctrl+Alt+N 下一张，Ctrl+Alt+P 上一张").size(12.0).color(theme::MUTED));
-                        ui.label(egui::RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(12.0).color(theme::MUTED));
+                        ui.label(egui::RichText::new("Ctrl+Alt+N 下一张，Ctrl+Alt+P 上一张").size(12.0).color(theme::muted(ui.ctx())));
+                        ui.label(egui::RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(12.0).color(theme::muted(ui.ctx())));
                     });
                     section(ui, "高级", |ui| {
                         if !ponyo_core::auth::unlocked() {
-                            ui.label(egui::RichText::new("高级设置受密码保护：API Key、NSFW 入口与手填代理。").size(12.0).color(theme::MUTED));
+                            ui.label(egui::RichText::new("高级设置受密码保护：API Key、NSFW 入口与手填代理。").size(12.0).color(theme::muted(ui.ctx())));
                             ui.add(egui::TextEdit::singleline(&mut self.advanced_pwd).password(true).hint_text(if ponyo_core::auth::has_password(&self.cfg.hidden_password_hash) { "输入访问密码" } else { "首次使用：设置访问密码" }));
                             ui.horizontal(|ui| {
                                 do_unlock = ui.button(if ponyo_core::auth::has_password(&self.cfg.hidden_password_hash) { "解锁" } else { "设置并解锁" }).clicked();
@@ -1018,7 +1088,7 @@ impl App {
                                 ui.label(egui::RichText::new("已解锁").color(theme::ACCENT));
                                 do_lock = ui.button("重新锁定").clicked();
                             });
-                            ui.label(egui::RichText::new("NSFW 分类需要 API Key，保存后立即生效").size(12.0).color(theme::MUTED));
+                            ui.label(egui::RichText::new("NSFW 分类需要 API Key，保存后立即生效").size(12.0).color(theme::muted(ui.ctx())));
                             let mut key = self.cfg.api_key.clone();
                             ui.horizontal(|ui| {
                                 if ui.add(egui::TextEdit::singleline(&mut key).password(!self.show_api_key).hint_text("Wallhaven API Key").desired_width(300.0)).changed() { self.cfg.api_key = key.trim().to_string(); self.cfg.save(&self.cfg_path); }
@@ -1026,7 +1096,7 @@ impl App {
                             });
                             if ui.checkbox(&mut self.cfg.show_nsfw, "首页显示 NSFW 分类").changed() { self.cfg.save(&self.cfg_path); }
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new("修改访问密码").size(12.0).color(theme::MUTED));
+                            ui.label(egui::RichText::new("修改访问密码").size(12.0).color(theme::muted(ui.ctx())));
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.advanced_pwd).password(true).hint_text("新密码"));
                                 do_change_pwd = ui.button("保存密码").clicked();
@@ -1092,7 +1162,7 @@ impl App {
 }
 
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(theme::RADIUS_CARD).inner_margin(egui::Margin::same(12))
+    egui::Frame::new().fill(theme::surface(ui.ctx())).stroke(egui::Stroke::new(1.0, theme::border(ui.ctx()))).corner_radius(theme::RADIUS_CARD).inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(title).size(16.0).strong());
             ui.add_space(6.0);
@@ -1102,12 +1172,20 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for App {
+    /// 隐藏到托盘时 eframe 不调用 `ui`，只调用 `logic`；这里消费「第二实例唤回」请求，
+    /// 让双击 exe 在隐藏态也能把窗口显示出来。
+    fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        if take_restore_request() { restore_main_window(ctx); }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden && self.sys.is_some() { ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         }
+        // 第二实例被启动（双击 exe）时，接受线程置位，这里唤回主窗口而非重复创建。
+        if take_restore_request() { restore_main_window(&ctx); }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.sys.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1169,7 +1247,7 @@ impl eframe::App for App {
         self.top_bar(ui);
         egui::Panel::bottom("sb").exact_size(28.0).show_separator_line(false).show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| { ui.label(egui::RichText::new(&self.status).size(12.0).color(theme::MUTED)); });
+            ui.horizontal(|ui| { ui.label(egui::RichText::new(&self.status).size(12.0).color(theme::muted(ui.ctx()))); });
         });
         self.side_bar(ui);
         self.gallery(ui);

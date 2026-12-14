@@ -37,12 +37,43 @@ fn probe() -> String {
     out
 }
 
+/// 单实例锁端口：首个实例监听，后续实例连上来即请求唤回主窗口。
+const SINGLE_INSTANCE_PORT: u16 = 47851;
+
+/// 第二个实例向已运行实例发送「显示主窗口」信号；返回是否成功送达。
+fn signal_running_instance() -> bool {
+    use std::io::Write;
+    std::net::TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT))
+        .and_then(|mut s| s.write_all(b"show"))
+        .is_ok()
+}
+
+/// 第二个实例启动时写一条脱敏日志，便于排查「双击没反应」。
+fn log_second_instance() {
+    let base = ponyo_core::paths::AppPaths::detect("");
+    let path = base.logs().join("ponyo.log");
+    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    let line = format!("{} 已有实例在运行，已请求唤回主窗口\n", ponyo_core::store::now_iso());
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--probe") {
         std::fs::write("probe.txt", probe()).ok();
         return Ok(());
     }
-    let _guard = match std::net::TcpListener::bind("127.0.0.1:47851") { Ok(l) => l, Err(_) => return Ok(()) };
-    let info = format!("{:?}", ponyo_platform::default_setter().monitors());
-    let _ = info; eframe::run_native("Ponyo 壁纸", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]), ..Default::default() }, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    // 单实例：抢到端口即为首个实例；抢不到说明已有实例，通知它显示主窗口后退出。
+    let guard = match std::net::TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+        Ok(l) => l,
+        Err(_) => { signal_running_instance(); log_second_instance(); return Ok(()); }
+    };
+    // 接受线程：任一连接都代表「用户再次启动」，唤回主窗口（不重复创建）。
+    std::thread::spawn(move || {
+        let _keep = guard;
+        for stream in _keep.incoming() {
+            if stream.is_ok() { app::signal_restore(); }
+        }
+    });
+    eframe::run_native("Ponyo 壁纸", eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]), ..Default::default() }, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

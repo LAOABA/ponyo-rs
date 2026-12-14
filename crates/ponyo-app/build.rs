@@ -23,10 +23,10 @@ fn collect_rs(dir: &Path, out: &mut BTreeSet<char>) {
         if p.is_dir() {
             if p.file_name().is_some_and(|n| n == "target") { continue; }
             collect_rs(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs")
-            && let Ok(s) = std::fs::read_to_string(&p)
-        {
-            out.extend(s.chars().filter(|c| !c.is_ascii_control()));
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                out.extend(s.chars().filter(|c| !c.is_ascii_control()));
+            }
         }
     }
 }
