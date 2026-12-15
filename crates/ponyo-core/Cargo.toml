@@ -1,0 +1,11 @@
+[package]
+name = "ponyo-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "socks-proxy"] }

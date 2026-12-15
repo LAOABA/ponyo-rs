@@ -1,0 +1,17 @@
+[package]
+name = "ponyo-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "PonyoWallpaper"
+path = "src/main.rs"
+
+[dependencies]
+ponyo-core = { path = "../ponyo-core" }
+ponyo-platform = { path = "../ponyo-platform" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.38", features = ["file", "image", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tray-icon = "0.21"
+global-hotkey = "0.7"
