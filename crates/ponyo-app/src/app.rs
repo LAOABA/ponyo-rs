@@ -180,9 +180,83 @@ fn top_bar_widths(full: f32) -> (f32, f32, f32) {
     ((full - right - gap).max(0.0), right, gap)
 }
 
+/// 分辨率档位（对齐 C# `MainForm.ResTiers`：v1.2.0 由 3 档 → 6 档）。
+const RESOLUTION_TIERS: &[(&str, &str)] = &[
+    ("1080p", "1920x1080"),
+    ("2K", "2560x1440"),
+    ("4K", "3840x2160"),
+    ("5K", "5120x2880"),
+    ("8K", "7680x4320"),
+    ("10K", "10240x4320"),
+];
+
+/// 目标显示器筛选（R-4 边界）：
+/// - `targets` 为空 → 全部显示器；
+/// - 非空 → 只保留 `targets` 里且当前仍连接着的（保持显示器枚举顺序，重复目标自然去重）；
+/// - 若筛选结果为空（目标全不在线）→ 回退为全部，保证不返回空集让上层除零。
+fn select_target_monitors(monitors: &[ponyo_platform::MonitorId], targets: &[String]) -> Vec<ponyo_platform::MonitorId> {
+    if targets.is_empty() {
+        return monitors.iter().map(|m| m.clone()).collect();
+    }
+    let picked: Vec<_> = monitors
+        .iter()
+        .filter(|m| targets.iter().any(|t| t.as_str() == m.0.as_str()))
+        .map(|m| m.clone())
+        .collect();
+    if picked.is_empty() {
+        monitors.iter().map(|m| m.clone()).collect()
+    } else {
+        picked
+    }
+}
+
+/// 每屏独立取图的下标（R-4）：第 i 块屏取 `batch[(offset + i) % batch_len]`。
+/// `batch_len == 0` 或 `monitor_count == 0` 返回空（不除零）；屏幕数超过批次大小回绕。
+fn per_monitor_picks(batch_len: usize, monitor_count: usize, offset: u64) -> Vec<usize> {
+    if batch_len == 0 || monitor_count == 0 {
+        return Vec::new();
+    }
+    let base = (offset % batch_len as u64) as usize;
+    (0..monitor_count).map(|i| (base + i) % batch_len).collect()
+}
+
+/// DPI 缩放：逻辑尺寸（点）按 `pixels_per_point` 换成物理像素。
+/// 非正 DPI 回退 1.0（不缩放）；clamp 到 0.5–4.0 避免缩放比例异常把控件撑爆。
+fn dpi_px(points: f32, pixels_per_point: f32) -> f32 {
+    let s = if pixels_per_point > 0.0 { pixels_per_point.clamp(0.5, 4.0) } else { 1.0 };
+    (points * s).max(1.0)
+}
+
+/// 角标（卡片左上角源标签徽章）DP I 缩放几何：返回 `(inset, pad_x, pad_y, radius_px)`。
+fn corner_mark_size(pixels_per_point: f32) -> (f32, f32, f32, f32) {
+    (
+        dpi_px(6.0, pixels_per_point),
+        dpi_px(6.0, pixels_per_point),
+        dpi_px(2.0, pixels_per_point),
+        dpi_px(6.0, pixels_per_point),
+    )
+}
+
+/// 菜单箭头 DPI 缩放尺寸：返回 `(宽, 高)`。
+fn arrow_size(pixels_per_point: f32) -> (f32, f32) {
+    (dpi_px(10.0, pixels_per_point), dpi_px(6.0, pixels_per_point))
+}
+
 fn menu_button<'a>(ui: &mut egui::Ui, text: &'a str, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    egui::containers::menu::MenuButton::from_button(egui::Button::new(text).right_text(egui::containers::menu::SubMenuButton::arrow_atom(Some(theme::text(ui.ctx())))))
-        .ui(ui, add).0
+    let resp = egui::containers::menu::MenuButton::from_button(egui::Button::new(text)).ui(ui, add).0;
+    paint_menu_arrow(ui, resp.rect);
+    resp
+}
+
+/// 菜单箭头：尺寸按 `ui.ctx().pixels_per_point()` 缩放（高 DPI 下不缩成小点）。
+fn paint_menu_arrow(ui: &egui::Ui, rect: egui::Rect) {
+    let (w, h) = arrow_size(ui.ctx().pixels_per_point());
+    let r = egui::Rect::from_center_size(rect.right_center() - egui::vec2(w * 1.2, 0.0), egui::vec2(w, h));
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![r.left_top(), r.right_top(), r.center_bottom()],
+        theme::text(ui.ctx()),
+        egui::Stroke::new(1.0, theme::border(ui.ctx())),
+    ));
 }
 
 fn ensure_thumb(sh: &Shared, tx: &mpsc::Sender<Msg>, it: &WallpaperItem) {
@@ -422,9 +496,14 @@ impl App {
     /// 每屏独立：按显示器数量取连续 N 张，分别设置。
     fn apply_multi(&self, its: Vec<WallpaperItem>) {
         let (sh, tx, fill) = (self.sh.clone(), self.tx.clone(), self.fill);
+        let targets = self.cfg.target_monitors.clone();
         std::thread::spawn(move || {
-            let mons = match sh.setter.monitors() {
-                Ok(m) if !m.is_empty() => m,
+            if its.is_empty() {
+            let _ = tx.send(Msg::Status("没有可分配的壁纸".into()));
+            return;
+        }
+        let mons = match sh.setter.monitors() {
+                Ok(m) if !m.is_empty() => select_target_monitors(&m, &targets),
                 _ => {
                     let msg = "读取显示器失败".to_string();
                     log_failure(&sh.log_path, &msg);
@@ -486,6 +565,7 @@ impl App {
                 let (sh, tx, gn) = (self.sh.clone(), self.tx.clone(), self.generation);
                 let resolution = self.cfg.resolution.clone();
                 let sorting = self.cfg.sorting.clone();
+                let targets = self.cfg.target_monitors.clone();
                 let en = self.enabled_indices();
                 let multi = self.per_monitor && self.sh.setter.capabilities().per_monitor;
                 std::thread::spawn(move || {
@@ -494,9 +574,15 @@ impl App {
                     for i in en { if let Ok(v) = sh.srcs[i].fetch(&sh.http, &req) { batch.extend(v); } }
                     if batch.is_empty() { let _ = tx.send(Msg::Status("所选范围暂无壁纸".into())); }
                     else if multi {
-                        let n = batch.len();
-                        let its: Vec<_> = (0..4).map(|k| batch[((gn as usize) + k) % n].clone()).collect();
-                        let _ = tx.send(Msg::RotateMulti(its));
+                        let mons = sh.setter.monitors().unwrap_or_default();
+                        let selected = select_target_monitors(&mons, &targets);
+                        let picks = per_monitor_picks(batch.len(), selected.len(), gn);
+                        if picks.is_empty() {
+                            let _ = tx.send(Msg::Status("没有可用显示器".into()));
+                        } else {
+                            let its: Vec<_> = picks.iter().map(|k| batch[*k].clone()).collect();
+                            let _ = tx.send(Msg::RotateMulti(its));
+                        }
                     } else {
                         let _ = tx.send(Msg::Rotate(batch[(gn as usize) % batch.len()].clone()));
                     }
@@ -650,6 +736,85 @@ mod tests {
         assert!((total - 1280.0).abs() < 0.01);
     }
 
+    #[test]
+    fn target_monitor_selection_boundaries() {
+        let mons = vec![ponyo_platform::MonitorId("M1".into()), ponyo_platform::MonitorId("M2".into()), ponyo_platform::MonitorId("M3".into())];
+        // 目标为空 → 全部显示器（顺序不变）
+        let all = select_target_monitors(&mons, &[]);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0.as_str(), "M1");
+        // 选子集：保持显示器枚举顺序，与目标书写顺序无关
+        let targets: Vec<String> = vec!["M3".into(), "M1".into()];
+        let picked = select_target_monitors(&mons, &targets);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].0.as_str(), "M1");
+        assert_eq!(picked[1].0.as_str(), "M3");
+        // 不存在的目标被忽略；全不匹配 → 回退全部（不返回空集）
+        let bad: Vec<String> = vec!["M9".into()];
+        assert_eq!(select_target_monitors(&mons, &bad).len(), 3);
+        // 重复目标自然去重
+        let dup: Vec<String> = vec!["M2".into(), "M2".into()];
+        assert_eq!(select_target_monitors(&mons, &dup).len(), 1);
+        // 无显示器 → 空
+        assert!(select_target_monitors(&[], &targets).is_empty());
+    }
+
+    #[test]
+    fn per_monitor_picks_guard_empty_and_wrap() {
+        assert!(per_monitor_picks(0, 3, 0).is_empty());
+        assert!(per_monitor_picks(5, 0, 0).is_empty());
+        let p = per_monitor_picks(5, 3, 2);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0], 2usize);
+        assert_eq!(p[1], 3usize);
+        assert_eq!(p[2], 4usize);
+        // 屏幕数超过批次大小：回绕且不出界
+        let q = per_monitor_picks(3, 5, 1);
+        assert_eq!(q.len(), 5);
+        for v in &q { assert!(*v < 3usize); }
+        assert_eq!(q[0], 1usize);
+        assert_eq!(q[2], 0usize);
+        // 单张批次：每块屏都取 0
+        let s = per_monitor_picks(1, 3, 7);
+        assert_eq!(s[0], 0usize);
+        assert_eq!(s[2], 0usize);
+    }
+
+    #[test]
+    fn dpi_scales_corner_mark_and_arrow() {
+        // 100% DPI 保持基准几何
+        let c = corner_mark_size(1.0);
+        assert!((c.0 - 6.0).abs() < 0.001 && (c.1 - 6.0).abs() < 0.001 && (c.2 - 2.0).abs() < 0.001 && (c.3 - 6.0).abs() < 0.001);
+        let a = arrow_size(1.0);
+        assert!((a.0 - 10.0).abs() < 0.001 && (a.1 - 6.0).abs() < 0.001);
+        // 200% DPI 等比放大
+        let a2 = arrow_size(2.0);
+        assert!((a2.0 - 20.0).abs() < 0.001 && (a2.1 - 12.0).abs() < 0.001);
+        assert!((corner_mark_size(1.5).0 - 9.0).abs() < 0.001);
+        // 非正 DPI 回退 1.0（不缩放、不产生 0/负尺寸）
+        let a0 = arrow_size(0.0);
+        assert!((a0.0 - 10.0).abs() < 0.001 && (a0.1 - 6.0).abs() < 0.001);
+        let an = arrow_size(-1.0);
+        assert!((an.0 - 10.0).abs() < 0.001 && (an.1 - 6.0).abs() < 0.001);
+        // 极端高 DPI 被夹到上限
+        assert!(arrow_size(99.0).0 <= 40.0);
+    }
+
+    #[test]
+    fn resolution_tiers_cover_six_cs_tiers() {
+        // 对齐 C# MainForm.ResTiers（v1.2.0：3 → 6 档）
+        assert_eq!(RESOLUTION_TIERS.len(), 6);
+        assert_eq!(RESOLUTION_TIERS[0].0, "1080p");
+        assert_eq!(RESOLUTION_TIERS[0].1, "1920x1080");
+        assert_eq!(RESOLUTION_TIERS[5].0, "10K");
+        assert_eq!(RESOLUTION_TIERS[5].1, "10240x4320");
+        assert!(RESOLUTION_TIERS.iter().any(|(l, v)| *l == "5K" && *v == "5120x2880"));
+        assert!(RESOLUTION_TIERS.iter().any(|(l, v)| *l == "8K" && *v == "7680x4320"));
+        // 默认分辨率在档位内
+        assert!(RESOLUTION_TIERS.iter().any(|(_, v)| *v == "2560x1440"));
+    }
+
+
     fn cmap_has(font: &[u8], ch: char) -> bool {
         if font.len() < 12 { return false; }
         let n = u16::from_be_bytes([font[4], font[5]]);
@@ -779,7 +944,7 @@ impl App {
             for m in FillMode::ALL { ui.add_enabled_ui(caps.fill_modes.contains(&m), |ui| { ui.radio_value(&mut self.fill, m, m.label()); }); }
             ui.add_space(4.0);
             ui.label(egui::RichText::new("分辨率").size(12.0).color(theme::muted(ui.ctx())));
-            for r in ["1920x1080", "2560x1440", "3840x2160"] { ui.radio_value(&mut self.cfg.resolution, r.to_string(), r); }
+            for (label, value) in RESOLUTION_TIERS { ui.radio_value(&mut self.cfg.resolution, (*value).to_string(), format!("{label} {value}")); }
             ui.add_space(4.0);
             ui.label(egui::RichText::new("排序").size(12.0).color(theme::muted(ui.ctx())));
             egui::ComboBox::from_id_salt("sorting").selected_text(&self.cfg.sorting).show_ui(ui, |ui| {
@@ -897,10 +1062,11 @@ impl App {
             if r.hovered() { ui.painter().rect_stroke(r.rect, theme::RADIUS_CARD, egui::Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside); }
             let label = it.source_label();
             let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), theme::TEXT);
-            let badge = egui::Rect::from_min_size(r.rect.left_top() + egui::vec2(6.0, 6.0), galley.size() + egui::vec2(12.0, 4.0));
-            ui.painter().rect_filled(badge, egui::CornerRadius::same(6), Color32::from_black_alpha(205));
-            ui.painter().rect_stroke(badge, egui::CornerRadius::same(6), egui::Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
-            ui.painter().galley(badge.min + egui::vec2(6.0, 2.0), galley, theme::TEXT);
+            let (inset, pad_x, pad_y, rad) = corner_mark_size(ui.ctx().pixels_per_point());
+            let badge = egui::Rect::from_min_size(r.rect.left_top() + egui::vec2(inset, inset), galley.size() + egui::vec2(pad_x * 2.0, pad_y * 2.0));
+            ui.painter().rect_filled(badge, egui::CornerRadius::same(rad as u8), Color32::from_black_alpha(205));
+            ui.painter().rect_stroke(badge, egui::CornerRadius::same(rad as u8), egui::Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
+            ui.painter().galley(badge.min + egui::vec2(pad_x, pad_y), galley, theme::TEXT);
             if r.hovered() {
                 let b = egui::Rect::from_min_size(r.rect.right_top() - egui::vec2(30.0, -8.0), egui::vec2(22.0, 22.0));
                 ui.painter().circle_filled(b.center(), 11.0, Color32::from_black_alpha(150));
